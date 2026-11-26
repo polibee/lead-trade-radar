@@ -52,6 +52,17 @@ export interface OrderSnapshot {
   totalPnl: number;
 }
 
+/**
+ * 上一次观察到的跟单席位，用于「满员 → 有空位」的状态转换判断。
+ * remaining 为 null 表示无法判断（接口缺字段），observedAt 为 null 表示还没记录过。
+ */
+export interface SlotState {
+  remaining: number | null;
+  currentCount: number | null;
+  maxCount: number | null;
+  observedAt: number | null;
+}
+
 const MIGRATIONS = [
   `
   CREATE TABLE IF NOT EXISTS trader (
@@ -140,6 +151,36 @@ const MIGRATIONS = [
     last_tweet_id TEXT,
     pending_since INTEGER,
     updated_at INTEGER NOT NULL
+  );
+  `,
+  `
+  CREATE TABLE IF NOT EXISTS signal_delivery (
+    trader_id TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    sent_at INTEGER,
+    message_id INTEGER,
+    error TEXT,
+    PRIMARY KEY (trader_id, dedupe_key, channel)
+  );
+  CREATE INDEX IF NOT EXISTS signal_delivery_channel ON signal_delivery(channel, sent_at);
+  CREATE TABLE IF NOT EXISTS notify_state (
+    channel TEXT PRIMARY KEY,
+    registered_at INTEGER NOT NULL
+  );
+  -- 升级兼容：已送达/已丢弃的历史行回填成 telegram 渠道记录；待发行故意不建记录，升级后继续补发。
+  INSERT OR IGNORE INTO notify_state (channel, registered_at)
+    SELECT 'telegram', 0 WHERE EXISTS (SELECT 1 FROM signal);
+  INSERT OR IGNORE INTO signal_delivery (trader_id, dedupe_key, channel, sent_at, message_id)
+    SELECT trader_id, dedupe_key, 'telegram', sent_at, message_id FROM signal WHERE sent_at IS NOT NULL;
+  `,
+  `
+  CREATE TABLE IF NOT EXISTS slot_state (
+    trader_id TEXT PRIMARY KEY,
+    remaining INTEGER,
+    current_count INTEGER,
+    max_count INTEGER,
+    observed_at INTEGER NOT NULL
   );
   `,
 ];
@@ -327,17 +368,89 @@ export class Store {  private readonly db: DatabaseSync;
     return Number(result.changes) > 0;
   }
 
-  markSent(traderId: string, dedupeKey: string, sentAt: number, messageId: number | null): void {
+  /**
+   * 注册推送渠道，返回该渠道的水位线（首次注册时间）。
+   *
+   * 水位线之前的信号视为「接入本渠道前就产生的历史信号」，不会补发：
+   * 新接入飞书时不会把历史 outbox 一次性刷屏，和 shadow 模式避免补发的目的一致。
+   * 生产代码在启动时（任何信号产生之前）注册，因此正常信号都大于水位线。
+   */
+  registerChannel(channel: string, registeredAt: number): number {
     this.db
-      .prepare("UPDATE signal SET sent_at = ?, message_id = ? WHERE trader_id = ? AND dedupe_key = ?")
-      .run(sentAt, messageId, traderId, dedupeKey);
+      .prepare("INSERT OR IGNORE INTO notify_state (channel, registered_at) VALUES (?, ?)")
+      .run(channel, registeredAt);
+    const row = this.db.prepare("SELECT registered_at FROM notify_state WHERE channel = ?").get(channel) as
+      | { registered_at?: number }
+      | undefined;
+    return Number(row?.registered_at ?? registeredAt);
   }
 
-  /** 永久性发送失败（chat_id 错、被踢、文本超长）：标记为不再重试，避免堵住队列。 */
-  markDropped(traderId: string, dedupeKey: string): void {
+  /** 某渠道还没处理过的待发信号，按创建时间升序；同毫秒内按插入顺序，保证推文分片顺序稳定。 */
+  listPendingForChannel(channel: string, limit = 50): SignalRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT s.* FROM signal s
+         JOIN notify_state n ON n.channel = ?
+         WHERE s.sent_at IS NULL
+           AND s.created_at >= n.registered_at
+           AND NOT EXISTS (
+             SELECT 1 FROM signal_delivery d
+             WHERE d.trader_id = s.trader_id AND d.dedupe_key = s.dedupe_key AND d.channel = n.channel
+           )
+         ORDER BY s.created_at ASC, s.rowid ASC LIMIT ?`,
+      )
+      .all(channel, limit) as Array<Record<string, unknown>>;
+    return rows.map(mapSignal);
+  }
+
+  markChannelSent(
+    traderId: string,
+    dedupeKey: string,
+    channel: string,
+    sentAt: number,
+    messageId: number | null,
+  ): void {
     this.db
-      .prepare("UPDATE signal SET sent_at = -1, message_id = NULL WHERE trader_id = ? AND dedupe_key = ?")
-      .run(traderId, dedupeKey);
+      .prepare(
+        `INSERT INTO signal_delivery (trader_id, dedupe_key, channel, sent_at, message_id, error)
+         VALUES (?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(trader_id, dedupe_key, channel) DO UPDATE SET
+           sent_at = excluded.sent_at, message_id = excluded.message_id, error = NULL`,
+      )
+      .run(traderId, dedupeKey, channel, sentAt, messageId);
+  }
+
+  /** 永久性发送失败（chat_id 错、被踢、签名错、文本超长）：该渠道不再重试，避免堵住队列。 */
+  markChannelDropped(traderId: string, dedupeKey: string, channel: string, error: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO signal_delivery (trader_id, dedupe_key, channel, sent_at, message_id, error)
+         VALUES (?, ?, ?, -1, NULL, ?)
+         ON CONFLICT(trader_id, dedupe_key, channel) DO UPDATE SET
+           sent_at = -1, message_id = NULL, error = excluded.error`,
+      )
+      .run(traderId, dedupeKey, channel, error);
+  }
+
+  /**
+   * 所有配置渠道都有结果（送达或永久丢弃）后，把 signal.sent_at 落定。
+   * 旧列保留下来供 `npm run stats` 和排障使用；多渠道的细粒度状态在 signal_delivery。
+   */
+  promoteSignalIfComplete(
+    traderId: string,
+    dedupeKey: string,
+    at: number,
+    channelCount: number,
+    messageId: number | null,
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE signal SET sent_at = ?, message_id = COALESCE(?, message_id)
+         WHERE trader_id = ? AND dedupe_key = ? AND sent_at IS NULL
+           AND (SELECT COUNT(*) FROM signal_delivery d
+                WHERE d.trader_id = signal.trader_id AND d.dedupe_key = signal.dedupe_key) >= ?`,
+      )
+      .run(at, messageId, traderId, dedupeKey, channelCount);
   }
 
   listOrderSnapshots(traderId: string, baseKey: string): OrderSnapshot[] {
@@ -377,7 +490,7 @@ export class Store {  private readonly db: DatabaseSync;
     return rows.map(mapSignal);
   }
 
-  /** 所有待发送信号，按创建时间升序；同一毫秒内按插入顺序，保证多条推文消息顺序稳定。 */
+  /** 还没落定的信号（至少一个渠道没处理完），按创建时间升序；主要用于排障和测试断言。 */
   listPendingSignals(limit = 50): SignalRow[] {
     const rows = this.db
       .prepare("SELECT * FROM signal WHERE sent_at IS NULL ORDER BY created_at ASC, rowid ASC LIMIT ?")
@@ -419,6 +532,33 @@ export class Store {  private readonly db: DatabaseSync;
            updated_at = excluded.updated_at`,
       )
       .run(traderId, at, Date.now());
+  }
+
+  /** 上一次观察到的跟单席位；没有记录时 remaining 为 null（首次运行，不提醒）。 */
+  getSlotState(traderId: string): SlotState {
+    const row = this.db.prepare("SELECT * FROM slot_state WHERE trader_id = ?").get(traderId) as
+      | Record<string, unknown>
+      | undefined;
+    return {
+      remaining: row?.remaining == null ? null : Number(row.remaining),
+      currentCount: row?.current_count == null ? null : Number(row.current_count),
+      maxCount: row?.max_count == null ? null : Number(row.max_count),
+      observedAt: row?.observed_at == null ? null : Number(row.observed_at),
+    };
+  }
+
+  saveSlotState(traderId: string, state: Omit<SlotState, "observedAt">, observedAt: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO slot_state (trader_id, remaining, current_count, max_count, observed_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(trader_id) DO UPDATE SET
+           remaining = excluded.remaining,
+           current_count = excluded.current_count,
+           max_count = excluded.max_count,
+           observed_at = excluded.observed_at`,
+      )
+      .run(traderId, state.remaining, state.currentCount, state.maxCount, observedAt);
   }
 
   getHealth(traderId: string): HealthRow {

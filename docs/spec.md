@@ -6,7 +6,7 @@
 
 ## §1 目标与边界
 
-监控币安「合约带单」的带单员，把他的**每一笔已成交委托**整理成一条 Telegram 消息，供人手动跟单。
+监控币安「合约带单」的带单员，把他的**每一笔已成交委托**整理成一条推送消息（Telegram / 飞书），供人手动跟单。
 
 - **不**下单、**不**持有交易 API Key、**不**计算建议仓位。
 - 只读币安公开的站内接口，无需登录。
@@ -88,7 +88,7 @@
 - 升级前已入库、但没有快照的订单会在下一轮补齐，不会被误判成补量。
 - 已入库的订单永不重推；进程重启不补发历史。
 - 发送失败留在 outbox，下一轮补发；发送成功但落库失败可能重复一次（至少一次语义）。
-- Telegram 4xx（chat_id 错、被踢、文本超长）是永久失败：标记 `sent_at = -1` 跳过，不堵住队列。
+- 渠道 4xx（chat_id 错、被踢、文本超长）是永久失败：该渠道的这条信号标记为丢弃（`signal_delivery.sent_at = -1`），不堵住队列。
 
 ## §6 信号
 
@@ -122,6 +122,7 @@
   避免告警后一直悬着。项目关闭的告警用稳定去重键，只发一次；该项目写入 `disabled_reason`，重启后不再排程。
 - **X 推文**：配置了 `xHandle` 的交易员，在一条 order / transfer 信号**真正送达**后，
   补推他 X 上「上次已推之后」的新推文。见 §6.1。
+- **跟单位置空出**：带单员从满员变为有空位时推一条。见 §6.2。
 
 ### §6.1 X 推文
 
@@ -133,6 +134,18 @@
 - 同一轮里信号先发、推文后发；推文写入同一 outbox，发送失败下轮补发。
 - 拉取失败只记日志、保留 `pending_since`，5 分钟后重试；不影响交易信号送达。
 - fxtwitter 实测会偶发瞬时 404：客户端内部先做 2 次短重试（400ms/800ms），仍失败才进入冷却。
+
+### §6.2 跟单位置
+
+`detail` 返回 `currentCopyCount`（当前跟单人数）与 `maxCopyCount`（上限）；
+上限优先取 `finalEffectiveMaxCopyCount`（风控后的实际可跟单数），缺失或非正数才退回 `maxCopyCount`。
+
+- 剩余名额 = `max - current`，不允许为负（币安缓存导致 `current` 偶尔略超 `max`）。
+- 两个字段任一缺失 → 无法判断，**不当作 0**，也不写状态、不提醒。
+- 只在「上一次满员（剩余 0）、这一次有空位」时提醒一次；首次运行只建立基线，不为本来就有空位的项目刷一条。
+- 已提醒的空位不会因后续轮询或重启重复提醒；名额再次满员后又空出，视为新的一次并重新提醒。
+- 状态持久化在 `slot_state`（每人一行，存 `remaining` / `current_count` / `max_count` / `observed_at`）。
+- 文案带检测时间与「可能已被抢完」提示：币安接口有秒级缓存延迟，热门带单员的空位常在几秒内被抢。
 
 ## §7 渲染
 
@@ -199,28 +212,42 @@ https://x.com/thankUcrypto/status/2121593758101942747
 ```
 
 超过单条上限时自动拆分，标题变为「新推文（1/2）」「新推文（2/2）」。媒体只提示「（N 张图）」或
-「（含视频）」，不在 Telegram 内展开；链接预览保持关闭。
+「（含视频）」，不在推送客户端内展开；链接预览保持关闭。
 
 ## §8 持久化
 
-SQLite（`node:sqlite`），表：`trader`（含 `disabled_reason`）、`lead_order`、`closed_position`、`ledger`、`order_snapshot`、`signal`、`health`、`tweet_state`。`PRAGMA user_version` 做迁移版本，`busy_timeout=5000`。
+SQLite（`node:sqlite`），表：`trader`（含 `disabled_reason`）、`lead_order`、`closed_position`、`ledger`、`order_snapshot`、`signal`、`signal_delivery`、`notify_state`、`slot_state`、`health`、`tweet_state`。`PRAGMA user_version` 做迁移版本，`busy_timeout=5000`。
 
 - 订单先入库再渲染，信号先入库再发送；订单、信号、账本、快照在同一个事务里提交。
-- `signal.sent_at` 为 null 表示待发；`-1` 表示永久失败已跳过；shadow 模式下写入时即标记为已处理，
+- `signal.sent_at` 为 null 表示还有配置渠道没处理完；所有渠道都有结果后落定，供 stats 使用。
+  `-1` 是旧版本遗留的「永久失败」标记，仍按已处理对待。shadow 模式下写入时即标记为已处理，
   将来打开推送不会补发历史。
+- `signal_delivery` 按 (信号, 渠道) 记录送达：`sent_at` 为 `-1` 表示该渠道永久失败已跳过，`error` 留错误摘要。
+- `notify_state.registered_at` 是渠道水位线：早于它的信号不补发，新接入渠道不会刷历史。
+- `slot_state` 存上次的跟单席位快照，用于判断「满员 → 空出」的状态转换（见 §6.2）。
 - `order_snapshot` 保存每笔委托的当前快照，用于补量差额计算；不再用「每归组键一行游标」。
 - `trader.disabled_reason` 非空表示该项目已停止（如带单项目关闭），重启后直接跳过，不会每 5 秒重启刷告警。
 - 预览入口（`npm run once`）默认写 `var/preview.sqlite`，绝不碰生产库，避免把真实订单标记成已处理。
 
 ## §9 推送
 
-Telegram Bot API `sendMessage`，纯文本。
+渠道：Telegram Bot API `sendMessage` + 飞书自定义机器人 webhook，都是纯文本。
 
-- 只重试明确未送达的错误：429 和请求发出前的连接失败（ECONNREFUSED / ENOTFOUND / EAI_AGAIN / UND_ERR_CONNECT_TIMEOUT）。
-- 超时、连接重置、5xx 不重试，交给 outbox 下一轮补发（幂等键保证不重复）。
+- 渠道按环境变量独立启用（`TELEGRAM_*` / `FEISHU_*`）；`push=true` 时至少要有一个，否则启动即失败，
+  避免「以为在推送、实际一条没发」。
+- 每个渠道有独立待发队列，`signal_delivery` 记录 (信号, 渠道) 的结果。Telegram 成功、飞书失败时，
+  下一轮只重试飞书，不会让 Telegram 重复收到；某渠道的瞬时错误只阻塞它自己。
+- 只重试明确未送达的错误：429（含飞书业务码 9499）和请求发出前的连接失败
+  （ECONNREFUSED / ENOTFOUND / EAI_AGAIN / UND_ERR_CONNECT_TIMEOUT）。
+- 超时、连接重置、5xx 不重试，交给 outbox 下一轮补发（幂等键 + 渠道记录保证不重复）。
+- 飞书失败时 HTTP 常为 200，只能按 `body.code` 判定：签名错 / IP 白名单 / 参数错
+  （19001–19003、19021、19024）是永久失败；未知业务码按可重试处理，宁可每轮报错也不静默丢信号。
+- 渠道首次注册时记水位线（`notify_state.registered_at`），早于它的信号不补发，
+  新接入飞书时不会把历史 outbox 一次性刷屏。
 - 同一轮先发交易信号，再发 X 推文；推文与信号共用 outbox，按 `created_at`、`rowid` 升序，失败下轮补发。
-- 只有 order / transfer 信号真正送达才触发推文；健康告警和推文自身不触发。
-- 推文消息的永久失败（4xx）与普通信号一致：标记 `sent_at = -1` 跳过，不堵队列。
+- 只有 order / transfer 信号至少送达一个渠道才触发推文；健康告警和推文自身不触发。
+- 所有应有渠道都有结果（送达或永久丢弃）后，才落定 `signal.sent_at`。
+- webhook URL 里的 access_token 与 Bot token 都是凭据：日志只打渠道名和业务错误码，绝不输出 URL。
 
 ## §10 多交易员
 
@@ -234,7 +261,7 @@ Telegram Bot API `sendMessage`，纯文本。
 
 ## §11 验收
 
-1. `npm run typecheck`、`npm test` 全绿（49 个测试）。
+1. `npm run typecheck`、`npm test` 全绿（73 个测试）。
 2. 回放 14 天真实订单：拉取 60 笔（含 3 笔同毫秒 ETH 委托），锚定后只剩 NVDA LONG 3206.99 一个未平仓；
    BTC 动作序列为 open→close→open→add→close。
 3. 平仓消息的入场价、杠杆、ROI、持有时间来自 `position-history`，与订单的 `totalPnl` 对得上；

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { BapiClient } from "../src/adapters/binance/bapi.ts";
+import { NotifierError } from "../src/adapters/notify/notifier.ts";
 import { Store } from "../src/adapters/sqlite/store.ts";
 import { TelegramError } from "../src/adapters/telegram/client.ts";
 import { TraderRunner, describeError } from "../src/app/runner.ts";
@@ -37,12 +38,15 @@ describe("轮询编排", () => {
       {
         store,
         client: fakeClient(orders, positions, detail),
-        notifier: {
-          async sendMessage(text: string) {
-            sent.push(text);
-            return { messageId: sent.length };
+        notifiers: [
+          {
+            channel: "telegram",
+            async sendMessage(text: string) {
+              sent.push(text);
+              return { messageId: sent.length };
+            },
           },
-        },
+        ],
         push: true,
         bootstrapDays: 14,
         now: () => 1_794_600_000_000,
@@ -78,12 +82,15 @@ describe("轮询编排", () => {
       {
         store,
         client: fakeClient([...orders, synthetic], positions, detail),
-        notifier: {
-          async sendMessage(text: string) {
-            sent.push(text);
-            return { messageId: sent.length };
+        notifiers: [
+          {
+            channel: "telegram",
+            async sendMessage(text: string) {
+              sent.push(text);
+              return { messageId: sent.length };
+            },
           },
-        },
+        ],
         push: true,
         bootstrapDays: 14,
         now: () => 1_794_600_100_000,
@@ -103,12 +110,15 @@ describe("轮询编排", () => {
       {
         store,
         client: fakeClient([...orders, synthetic], positions, detail),
-        notifier: {
-          async sendMessage(text: string) {
-            sent.push(text);
-            return { messageId: sent.length };
+        notifiers: [
+          {
+            channel: "telegram",
+            async sendMessage(text: string) {
+              sent.push(text);
+              return { messageId: sent.length };
+            },
           },
-        },
+        ],
         push: true,
         bootstrapDays: 14,
         now: () => 1_794_600_200_000,
@@ -118,6 +128,115 @@ describe("轮询编排", () => {
     );
     expect(await again.cycle()).toHaveLength(0);
     expect(sent).toHaveLength(1);
+    store.close();
+  });
+
+  it("跟单位置空出时提醒一次，满员后再空出会再提醒", async () => {
+    const store = new Store(":memory:");
+    const positions = loadPositions();
+    const orders = loadOrders();
+    const baseDetail = loadDetail();
+    const traderConfig = { id: "aoying", portfolioId: baseDetail.leadPortfolioId, label: baseDetail.nickname, enabled: true };
+    // 回放样本本身就是满员（1000/1000）
+    let counts = { current: 1000, max: 1000 };
+
+    const makeRunner = (now: number) =>
+      new TraderRunner(
+        {
+          store,
+          client: {
+            async fetchDetail() {
+              return { ...baseDetail, currentCopyCount: counts.current, maxCopyCount: counts.max };
+            },
+            async fetchClosedPositions() {
+              return positions;
+            },
+            async fetchOrders() {
+              return orders;
+            },
+            async fetchTransfers() {
+              return [];
+            },
+          } as unknown as BapiClient,
+          notifiers: [],
+          push: false,
+          bootstrapDays: 14,
+          now: () => now,
+          log: () => {},
+        },
+        traderConfig,
+      );
+
+    const alerts = () =>
+      store.listSignals(50).filter((row) => row.action === "alert" && row.text.includes("腾出跟单位置"));
+
+    await makeRunner(1_794_600_000_000).bootstrapIfNeeded();
+
+    // 首轮满员：建立基线，不提醒
+    await makeRunner(1_794_600_100_000).cycle();
+    expect(alerts()).toHaveLength(0);
+    expect(store.getSlotState("aoying")).toMatchObject({ remaining: 0, currentCount: 1000, maxCount: 1000 });
+
+    // 腾出 1 个位置：提醒一次
+    counts = { current: 999, max: 1000 };
+    await makeRunner(1_794_600_200_000).cycle();
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0]!.text).toContain("剩余 1 个");
+    expect(alerts()[0]!.text).toContain("999/1000");
+
+    // 位置还在（或有更多）：不重复提醒
+    await makeRunner(1_794_600_300_000).cycle();
+    counts = { current: 998, max: 1000 };
+    await makeRunner(1_794_600_400_000).cycle();
+    expect(alerts()).toHaveLength(1);
+
+    // 再次满员 → 又空出：新的一次空位，重新提醒
+    counts = { current: 1000, max: 1000 };
+    await makeRunner(1_794_600_500_000).cycle();
+    expect(alerts()).toHaveLength(1);
+    counts = { current: 999, max: 1000 };
+    await makeRunner(1_794_600_600_000).cycle();
+    expect(alerts()).toHaveLength(2);
+    store.close();
+  });
+
+  it("detail 缺席位字段时不提醒，也不写坏状态", async () => {
+    const store = new Store(":memory:");
+    const positions = loadPositions();
+    const orders = loadOrders();
+    const baseDetail = loadDetail();
+    const traderConfig = { id: "aoying", portfolioId: baseDetail.leadPortfolioId, label: baseDetail.nickname, enabled: true };
+
+    const runner = new TraderRunner(
+      {
+        store,
+        client: {
+          async fetchDetail() {
+            return { ...baseDetail, currentCopyCount: null, maxCopyCount: null };
+          },
+          async fetchClosedPositions() {
+            return positions;
+          },
+          async fetchOrders() {
+            return orders;
+          },
+          async fetchTransfers() {
+            return [];
+          },
+        } as unknown as BapiClient,
+        notifiers: [],
+        push: false,
+        bootstrapDays: 14,
+        now: () => 1_794_600_100_000,
+        log: () => {},
+      },
+      traderConfig,
+    );
+
+    await runner.bootstrapIfNeeded();
+    await runner.cycle();
+    expect(store.listSignals(50).filter((row) => row.text.includes("腾出跟单位置"))).toHaveLength(0);
+    expect(store.getSlotState("aoying").observedAt).toBeNull();
     store.close();
   });
 
@@ -132,7 +251,7 @@ describe("轮询编排", () => {
         {
           store,
           client: fakeClient(all, positions, detail),
-          notifier: null,
+          notifiers: [],
           push: false,
           bootstrapDays: 14,
           now: () => now,
@@ -175,7 +294,7 @@ describe("轮询编排", () => {
         {
           store,
           client: fakeClient(all, positions, detail),
-          notifier: null,
+          notifiers: [],
           push: false,
           bootstrapDays: 14,
           now: () => now,
@@ -211,6 +330,7 @@ describe("轮询编排", () => {
     let failNext = true;
 
     const notifier = {
+      channel: "telegram",
       async sendMessage(text: string) {
         if (failNext) {
           failNext = false;
@@ -226,7 +346,7 @@ describe("轮询编排", () => {
         {
           store,
           client: fakeClient(all, positions, detail),
-          notifier,
+          notifiers: [notifier],
           push: true,
           bootstrapDays: 14,
           now: () => now,
@@ -275,7 +395,7 @@ describe("轮询编排", () => {
       {
         store,
         client: fakeClient(orders, positions, detail),
-        notifier: null,
+        notifiers: [],
         push: false,
         bootstrapDays: 14,
         now: () => 1_794_600_000_000,
@@ -304,7 +424,7 @@ describe("轮询编排", () => {
             return [];
           },
         } as unknown as BapiClient,
-        notifier: null,
+        notifiers: [],
         push: false,
         bootstrapDays: 14,
         now: () => 1_794_600_100_000,
@@ -329,7 +449,7 @@ describe("轮询编排", () => {
       {
         store,
         client: fakeClient(orders, positions, detail),
-        notifier: null,
+        notifiers: [],
         push: false,
         bootstrapDays: 14,
         now: () => 1_794_600_180_000,
@@ -421,12 +541,15 @@ describe("信号后补推 X 推文", () => {
       {
         store,
         client,
-        notifier: {
-          async sendMessage(text: string) {
-            sent.push(text);
-            return { messageId: sent.length };
+        notifiers: [
+          {
+            channel: "telegram",
+            async sendMessage(text: string) {
+              sent.push(text);
+              return { messageId: sent.length };
+            },
           },
-        },
+        ],
         push: true,
         bootstrapDays: 14,
         now: () => clock,
@@ -510,12 +633,15 @@ describe("信号后补推 X 推文", () => {
       {
         store,
         client,
-        notifier: {
-          async sendMessage(text: string) {
-            sent.push(text);
-            return { messageId: sent.length };
+        notifiers: [
+          {
+            channel: "telegram",
+            async sendMessage(text: string) {
+              sent.push(text);
+              return { messageId: sent.length };
+            },
           },
-        },
+        ],
         push: true,
         bootstrapDays: 14,
         now: () => clock,
@@ -562,6 +688,159 @@ describe("信号后补推 X 推文", () => {
     expect(sent).toHaveLength(2);
     expect(sent[1]).toContain("新推文 1 条");
     expect(store.getTweetState("aoying")).toEqual({ lastTweetId: "2121593758101942801", pendingSince: null });
+    expect(store.listPendingSignals()).toHaveLength(0);
+    store.close();
+  });
+
+  it("多渠道：一个渠道失败只重试该渠道，不重复推送到已成功的渠道", async () => {
+    const store = new Store(":memory:");
+    const positions = loadPositions();
+    const orders = loadOrders();
+    const detail = loadDetail();
+    const traderConfig = { id: "aoying", portfolioId: detail.leadPortfolioId, label: detail.nickname, enabled: true };
+    const telegramSent: string[] = [];
+    const feishuSent: string[] = [];
+    let feishuDown = true;
+
+    const notifiers = [
+      {
+        channel: "telegram",
+        async sendMessage(text: string) {
+          telegramSent.push(text);
+          return { messageId: telegramSent.length };
+        },
+      },
+      {
+        channel: "feishu",
+        async sendMessage(text: string) {
+          if (feishuDown) {
+            throw new NotifierError("飞书 9499: too many request", 429);
+          }
+          feishuSent.push(text);
+          return { messageId: null };
+        },
+      },
+    ];
+
+    const makeRunner = (all: LeadOrder[], now: number) =>
+      new TraderRunner(
+        {
+          store,
+          client: fakeClient(all, positions, detail),
+          notifiers,
+          push: true,
+          bootstrapDays: 14,
+          now: () => now,
+          log: () => {},
+        },
+        traderConfig,
+      );
+
+    await makeRunner(orders, 1_794_600_000_000).bootstrapIfNeeded();
+    const lastSeen = store.getTrader("aoying")!.lastSeenMs;
+    const order: LeadOrder = {
+      symbol: "ETHUSDT",
+      baseAsset: "ETH",
+      quoteAsset: "USDT",
+      side: "SELL",
+      positionSide: "SHORT",
+      type: "MARKET",
+      executedQty: 10,
+      avgPrice: 2_000,
+      totalPnl: 0,
+      orderTime: lastSeen + 1_000,
+      orderUpdateTime: lastSeen + 1_000,
+    };
+
+    await makeRunner([...orders, order], 1_794_600_100_000).cycle();
+    expect(telegramSent).toHaveLength(1);
+    expect(feishuSent).toHaveLength(0);
+    // Telegram 已完成，不会因为飞书失败而在下一轮重发
+    expect(store.listPendingForChannel("telegram")).toHaveLength(0);
+    expect(store.listPendingForChannel("feishu")).toHaveLength(1);
+    // 还有渠道没结果，signal.sent_at 保持待发
+    expect(store.listPendingSignals()).toHaveLength(1);
+
+    feishuDown = false;
+    await makeRunner([...orders, order], 1_794_600_200_000).cycle();
+    expect(telegramSent).toHaveLength(1);
+    expect(feishuSent).toHaveLength(1);
+    expect(feishuSent[0]).toBe(telegramSent[0]);
+    expect(store.listPendingForChannel("feishu")).toHaveLength(0);
+    expect(store.listPendingSignals()).toHaveLength(0);
+    store.close();
+  });
+
+  it("多渠道：一个渠道永久失败不会挡住另一个渠道的后续信号", async () => {
+    const store = new Store(":memory:");
+    const positions = loadPositions();
+    const orders = loadOrders();
+    const detail = loadDetail();
+    const traderConfig = { id: "aoying", portfolioId: detail.leadPortfolioId, label: detail.nickname, enabled: true };
+    const telegramSent: string[] = [];
+    const feishuSent: string[] = [];
+
+    const notifiers = [
+      {
+        channel: "telegram",
+        async sendMessage(text: string) {
+          telegramSent.push(text);
+          return { messageId: telegramSent.length };
+        },
+      },
+      {
+        channel: "feishu",
+        async sendMessage(text: string) {
+          // 机器人签名配错：飞书对每条消息都返回永久错误
+          throw new NotifierError("飞书 19021: sign match fail", 400);
+        },
+      },
+    ];
+
+    const makeRunner = (all: LeadOrder[], now: number) =>
+      new TraderRunner(
+        {
+          store,
+          client: fakeClient(all, positions, detail),
+          notifiers,
+          push: true,
+          bootstrapDays: 14,
+          now: () => now,
+          log: () => {},
+        },
+        traderConfig,
+      );
+
+    await makeRunner(orders, 1_794_600_000_000).bootstrapIfNeeded();
+    const lastSeen = store.getTrader("aoying")!.lastSeenMs;
+    const first: LeadOrder = {
+      symbol: "ETHUSDT",
+      baseAsset: "ETH",
+      quoteAsset: "USDT",
+      side: "SELL",
+      positionSide: "SHORT",
+      type: "MARKET",
+      executedQty: 10,
+      avgPrice: 2_000,
+      totalPnl: 0,
+      orderTime: lastSeen + 1_000,
+      orderUpdateTime: lastSeen + 1_000,
+    };
+    await makeRunner([...orders, first], 1_794_600_100_000).cycle();
+
+    const second: LeadOrder = {
+      ...first,
+      executedQty: 11,
+      orderTime: lastSeen + 2_000,
+      orderUpdateTime: lastSeen + 2_000,
+    };
+    await makeRunner([...orders, first, second], 1_794_600_200_000).cycle();
+
+    // 两条信号 Telegram 都收到了；飞书每条都判永久失败并跳过，队列不被堵住
+    expect(telegramSent).toHaveLength(2);
+    expect(feishuSent).toHaveLength(0);
+    expect(store.listPendingForChannel("telegram")).toHaveLength(0);
+    expect(store.listPendingForChannel("feishu")).toHaveLength(0);
     expect(store.listPendingSignals()).toHaveLength(0);
     store.close();
   });

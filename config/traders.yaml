@@ -3,7 +3,7 @@
 pollSeconds: 60
 # 启动时回补多少天的订单来建立持仓账本（不推送）。
 bootstrapDays: 14
-# true 才会真的发 Telegram；shadow 阶段保持 false。
+# true 才会真的推送到已配置渠道；shadow 阶段保持 false。
 push: true
 
 traders:

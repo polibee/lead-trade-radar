@@ -126,7 +126,27 @@ const detailSchema = z.object({
   marginBalance: z.coerce.number().optional().default(0),
   aumAmount: z.coerce.number().optional().default(0),
   lastTradeTime: z.coerce.number().optional().default(0),
+  // 跟单席位。nullish：接口有时返回 null（如 finalEffectiveMaxCopyCount），缺失时保持 null 而不是 0。
+  currentCopyCount: z.coerce.number().nullish(),
+  maxCopyCount: z.coerce.number().nullish(),
+  finalEffectiveMaxCopyCount: z.coerce.number().nullish(),
 });
+
+/**
+ * 取有效的跟单上限：风控后的 `finalEffectiveMaxCopyCount` 才是真正可跟单数，
+ * 缺失或非正数时退回 `maxCopyCount`。两者都不可用返回 null。
+ */
+function effectiveMaxCopyCount(data: {
+  maxCopyCount?: number | null | undefined;
+  finalEffectiveMaxCopyCount?: number | null | undefined;
+}): number | null {
+  for (const value of [data.finalEffectiveMaxCopyCount, data.maxCopyCount]) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+      return value;
+    }
+  }
+  return null;
+}
 
 export interface BapiClientOptions {
   fetch: typeof fetch;
@@ -153,7 +173,12 @@ export class BapiClient {
     if (!parsed.success) {
       throw new SchemaChangedError("detail", parsed.error.issues.map((i) => i.path.join(".")).join(","));
     }
-    return parsed.data;
+    const { finalEffectiveMaxCopyCount, ...rest } = parsed.data;
+    return {
+      ...rest,
+      currentCopyCount: rest.currentCopyCount ?? null,
+      maxCopyCount: effectiveMaxCopyCount({ maxCopyCount: rest.maxCopyCount, finalEffectiveMaxCopyCount }),
+    };
   }
 
   async fetchOrders(portfolioId: string, startTime: number, endTime: number): Promise<LeadOrder[]> {

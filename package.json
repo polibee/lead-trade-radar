@@ -11,8 +11,10 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "start": "NODE_USE_ENV_PROXY=1 HTTPS_PROXY=${HTTPS_PROXY:-http://127.0.0.1:7890} tsx src/entry/run.ts",
+    "start:prod": "node --env-file-if-exists=.env --import tsx src/entry/run.ts",
     "once": "NODE_USE_ENV_PROXY=1 HTTPS_PROXY=${HTTPS_PROXY:-http://127.0.0.1:7890} tsx src/entry/once.ts",
     "tweets": "NODE_USE_ENV_PROXY=1 HTTPS_PROXY=${HTTPS_PROXY:-http://127.0.0.1:7890} tsx src/entry/tweets.ts",
+    "notify:test": "tsx src/entry/notify-test.ts",
     "replay": "tsx src/entry/replay.ts",
     "stats": "tsx src/entry/stats.ts"
   },

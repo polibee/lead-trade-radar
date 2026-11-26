@@ -4,13 +4,18 @@
  * 环境变量：
  * - CONFIG_PATH  默认 <项目根>/config/traders.yaml
  * - DB_PATH      默认 <项目根>/var/radar.sqlite
- * - TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID  push=true 时必填
+ * - TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID  配了才启用 Telegram 渠道
+ * - FEISHU_WEBHOOK_URL / FEISHU_SECRET     配了才启用飞书渠道（secret 仅在开启签名校验时需要）
  * - RADAR_PUSH   1/0，覆盖配置里的 push（便于临时打开）
+ *
+ * push=true 时至少要有一个渠道，否则启动即失败：避免以为在推送、实际什么都没发。
  */
 
 import { fileURLToPath } from "node:url";
 import { BapiClient, BapiError } from "../adapters/binance/bapi.ts";
 import { createDepthFetcher, createMarkPriceFetcher } from "../adapters/binance/market.ts";
+import { FeishuClient } from "../adapters/feishu/client.ts";
+import type { Notifier } from "../adapters/notify/notifier.ts";
 import { Store } from "../adapters/sqlite/store.ts";
 import { TelegramClient } from "../adapters/telegram/client.ts";
 import { FxTwitterClient } from "../adapters/x/client.ts";
@@ -29,22 +34,47 @@ const client = new BapiClient({ fetch });
 const priceOf = createMarkPriceFetcher(fetch);
 const depthOf = createDepthFetcher(fetch);
 const tweetSource = new FxTwitterClient({ fetch });
-const notifier =
-  push && process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID
-    ? new TelegramClient({
+
+// 渠道按环境变量独立启用：两个都配就都推，只配一个就只推一个。
+const notifiers: Notifier[] = [];
+if (push) {
+  if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
+    notifiers.push(
+      new TelegramClient({
         token: process.env.TELEGRAM_BOT_TOKEN,
         chatId: process.env.TELEGRAM_CHAT_ID,
         fetch,
-      })
-    : null;
+      }),
+    );
+  }
+  if (process.env.FEISHU_WEBHOOK_URL) {
+    notifiers.push(
+      new FeishuClient({
+        webhookUrl: process.env.FEISHU_WEBHOOK_URL,
+        secret: process.env.FEISHU_SECRET,
+        fetch,
+      }),
+    );
+  }
+}
 
-if (push && !notifier) {
-  throw new Error("push=true 但缺少 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID");
+if (push && notifiers.length === 0) {
+  throw new Error(
+    "push=true 但没有配置任何推送渠道：需要 TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID，或 FEISHU_WEBHOOK_URL",
+  );
+}
+
+// 启动时（任何信号产生之前）登记渠道水位线：新渠道不会补发接入前的历史信号。
+for (const notifier of notifiers) {
+  store.registerChannel(notifier.channel, Date.now());
 }
 
 const log = (message: string, extra: Record<string, unknown> = {}) => {
   console.log(JSON.stringify({ ts: new Date().toISOString(), message, ...extra }));
 };
+
+// 只打渠道名：飞书 webhook URL 和 Telegram token 都是凭据，不能进日志。
+log("推送渠道", { channels: notifiers.map((notifier) => notifier.channel) });
 
 const enabledTraders = config.traders
   .filter((trader) => trader.enabled)
@@ -59,7 +89,7 @@ const enabledTraders = config.traders
 const runners = enabledTraders.map(
   (trader) =>
     new TraderRunner(
-      { store, client, notifier, push, bootstrapDays: config.bootstrapDays, now: Date.now, log, priceOf, depthOf, tweetSource },
+      { store, client, notifiers, push, bootstrapDays: config.bootstrapDays, now: Date.now, log, priceOf, depthOf, tweetSource },
       trader,
     ),
 );

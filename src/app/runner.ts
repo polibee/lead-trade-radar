@@ -6,25 +6,25 @@
  */
 
 import type { BapiClient } from "../adapters/binance/bapi.ts";
+import { NotifierError, type Notifier } from "../adapters/notify/notifier.ts";
 import type { SignalRow, Store } from "../adapters/sqlite/store.ts";
-import { TelegramError } from "../adapters/telegram/client.ts";
 import type { TraderConfig } from "../config/config.ts";
 import { applyAnchor, applyOrder, createLedger, type Ledger } from "../domain/ledger.ts";
 import { orderBaseKey, orderDedupeKey } from "../domain/order.ts";
-import { renderOrderSignal, renderTweetDigest } from "../domain/render.ts";
+import { renderOrderSignal, renderTweetDigest, fmtTime } from "../domain/render.ts";
 import { buildOrderSignal, type TraderRef } from "../domain/signal.ts";
+import { isSlotOpened, readSlots, renderSlotOpened } from "../domain/slots.ts";
 import { compareTweetIds, eligibleTweets, newestTweetId, newTweetsSince, type TweetSource } from "../domain/tweet.ts";
 import type { ClosedPosition, LeadOrder, TraderDetail, TransferRecord } from "../domain/types.ts";
 import type { DepthSnapshot } from "../domain/followability.ts";
 
-export interface Notifier {
-  sendMessage(text: string): Promise<{ messageId: number | null }>;
-}
+export type { Notifier };
 
 export interface RunnerDeps {
   store: Store;
   client: BapiClient;
-  notifier: Notifier | null;
+  /** 已启用的推送渠道；空数组等价于 shadow 模式。 */
+  notifiers: Notifier[];
   push: boolean;
   bootstrapDays: number;
   now: () => number;
@@ -63,6 +63,11 @@ export class TraderRunner {
   ) {
     this.trader = trader;
     this.ref = { id: trader.id, portfolioId: trader.portfolioId, label: trader.label };
+  }
+
+  /** 真实推送：push 打开且至少配置了一个渠道。 */
+  private get canPush(): boolean {
+    return this.deps.push && this.deps.notifiers.length > 0;
   }
 
   /** 首次启动：回补历史订单建账本，静默入库，不推送。 */
@@ -134,7 +139,7 @@ export class TraderRunner {
 
   /** 跑一轮，返回本轮新产生的信号文本（便于 CLI 预览）。 */
   async cycle(): Promise<string[]> {
-    const { store, client, now, log, push, notifier } = this.deps;
+    const { store, client, now, log, push } = this.deps;
     const traderId = this.trader.id;
     const emitted: string[] = [];
 
@@ -149,6 +154,7 @@ export class TraderRunner {
       this.emitAlert(`⚠️ ${this.trader.label} 状态变化：${this.lastStatus} → ${detail.status}`, `status|${detail.status}`);
     }
     this.lastStatus = detail.status;
+    this.checkSlots(detail);
 
     const closed = await client.fetchClosedPositions(this.trader.portfolioId, 2);
     store.upsertClosedPositions(traderId, closed);
@@ -348,7 +354,7 @@ export class TraderRunner {
       );
     }
 
-    if (push && notifier) {
+    if (this.canPush) {
       await this.flushOutbox();
       await this.pushDueTweets();
     }
@@ -359,7 +365,7 @@ export class TraderRunner {
 
   /** 带单项目关闭等永久故障：停止监控并确保告警只发一次。 */
   async disable(reason: string): Promise<void> {
-    const { store, log, push, notifier } = this.deps;
+    const { store, log } = this.deps;
     const health = store.getHealth(this.trader.id);
     store.setHealth({
       traderId: this.trader.id,
@@ -371,44 +377,84 @@ export class TraderRunner {
     // 稳定键：重启后重复 insert 会被忽略，不会每 5 秒刷一条告警。
     this.emitAlert(`🛑 ${this.trader.label} 已停止监控：${reason}`, "disabled");
     log("停止监控", { trader: this.trader.id, reason });
-    if (push && notifier) {
+    if (this.canPush) {
       await this.flushOutbox();
     }
   }
 
-  /** 发件箱：把所有尚未发送的信号补发出去；失败的下轮再试。返回本轮真正送达的行。 */
+  /**
+   * 发件箱：按渠道各自补发。
+   *
+   * 每个渠道有独立的待发队列和送达记录：Telegram 成功、飞书失败时，
+   * 下一轮只重试飞书，不会让 Telegram 收到重复消息。
+   * 某渠道的瞬时错误只阻塞它自己的队列，不影响其他渠道继续发。
+   * 返回本轮「至少送达一个渠道」的行，用于触发补推 X 推文。
+   */
   async flushOutbox(): Promise<SignalRow[]> {
-    const { store, notifier, now, log } = this.deps;
-    const sent: SignalRow[] = [];
-    if (!notifier) {
-      return sent;
+    const { store, now, log } = this.deps;
+    const delivered = new Map<string, SignalRow>();
+    const settled = new Map<string, SignalRow>();
+    const messageIds = new Map<string, number | null>();
+    if (!this.canPush) {
+      return [];
     }
-    const pending = store.listPendingSignals(50);
-    for (const row of pending) {
-      try {
-        const result = await notifier.sendMessage(row.text);
-        store.markSent(row.traderId, row.dedupeKey, now(), result.messageId);
-        sent.push(row);
-        this.lastPushError = null;
-      } catch (error) {
-        this.lastPushError = String(error);
-        if (error instanceof TelegramError && error.permanent) {
-          // 永久错误（chat_id 错、被踢、文本超长）不能堵住队列：丢弃并继续。
-          store.markDropped(row.traderId, row.dedupeKey);
-          log("永久发送失败，已跳过", { trader: row.traderId, error: String(error) });
-          continue;
+
+    const watermarks = new Map<string, number>();
+    for (const notifier of this.deps.notifiers) {
+      watermarks.set(notifier.channel, store.registerChannel(notifier.channel, now()));
+      const pending = store.listPendingForChannel(notifier.channel, 50);
+      for (const row of pending) {
+        const key = `${row.traderId}\u0000${row.dedupeKey}`;
+        try {
+          const result = await notifier.sendMessage(row.text);
+          store.markChannelSent(row.traderId, row.dedupeKey, notifier.channel, now(), result.messageId);
+          settled.set(key, row);
+          delivered.set(key, row);
+          if (result.messageId !== null) {
+            messageIds.set(key, result.messageId);
+          }
+          this.lastPushError = null;
+        } catch (error) {
+          this.lastPushError = String(error);
+          if (error instanceof NotifierError && error.permanent) {
+            // 永久错误（chat_id 错、被踢、签名错、文本超长）不能堵住队列：丢弃并继续。
+            store.markChannelDropped(row.traderId, row.dedupeKey, notifier.channel, String(error));
+            settled.set(key, row);
+            log("永久发送失败，已跳过", {
+              trader: row.traderId,
+              channel: notifier.channel,
+              error: String(error),
+            });
+            continue;
+          }
+          log("发送失败，留在 outbox", {
+            trader: row.traderId,
+            channel: notifier.channel,
+            error: String(error),
+          });
+          break;
         }
-        log("发送失败，留在 outbox", { trader: row.traderId, error: String(error) });
-        break;
       }
     }
 
+    // 所有渠道都有结果（送达或永久丢弃）后才落定 signal.sent_at，供 stats 与排障使用。
+    for (const [key, row] of settled) {
+      // 只要求「信号产生时已存在的渠道」都有结果：新接入的渠道不倒查历史。
+      const expected = [...watermarks.values()].filter((registeredAt) => registeredAt <= row.createdAt).length;
+      store.promoteSignalIfComplete(
+        row.traderId,
+        row.dedupeKey,
+        now(),
+        Math.max(1, expected),
+        messageIds.get(key) ?? null,
+      );
+    }
+
+    const sent = [...delivered.values()];
     // 只有交易信号真正送达才补推文；健康告警、推文自身都不触发。
     // 按 trader 标记而不是只看自己：多交易员时别的 runner 可能先 flush 走我的信号。
-    if (this.deps.push) {
-      const due = new Set(
-        sent.filter((row) => TRIGGER_ACTIONS.has(row.action)).map((row) => row.traderId),
-      );
+    if (sent.length > 0) {
+      const due = new Set(sent.filter((row) => TRIGGER_ACTIONS.has(row.action)).map((row) => row.traderId));
       for (const traderId of due) {
         store.markTweetsPending(traderId, now());
       }
@@ -421,9 +467,9 @@ export class TraderRunner {
    * 首次运行只建立基线，不补历史；拉取失败保留 pending_since，冷却后重试。
    */
   private async pushDueTweets(): Promise<void> {
-    const { store, now, log, tweetSource, push, notifier } = this.deps;
+    const { store, now, log, tweetSource } = this.deps;
     const handle = this.trader.xHandle;
-    if (!handle || !tweetSource || !push || !notifier) {
+    if (!handle || !tweetSource || !this.canPush) {
       return;
     }
     const traderId = this.trader.id;
@@ -492,6 +538,42 @@ export class TraderRunner {
     }
   }
 
+  /**
+   * 跟单席位提醒（docs/spec.md §6.2）：只在「上次满员、这次有空位」时推一条。
+   *
+   * 去重键带检测时间：同一个空位不会因为后续轮询重复提醒（状态已落库，
+   * 下次 previous 不再满员），但「满员 → 空出」再来一次时会重新提醒。
+   * 只用 current/max 做键不够——两次空出可能都是 999/1000，会被误判成重复。
+   */
+  private checkSlots(detail: TraderDetail): void {
+    const { store, now, log } = this.deps;
+    const reading = readSlots(detail.currentCopyCount, detail.maxCopyCount);
+    if (reading.remaining === null) {
+      return;
+    }
+    const previous = store.getSlotState(this.trader.id);
+    const at = now();
+    if (isSlotOpened(previous.remaining, reading.remaining)) {
+      const text = renderSlotOpened({
+        label: this.trader.label,
+        reading,
+        at: fmtTime(at),
+      });
+      this.emitAlert(text, `slot|${reading.current}-${reading.max}|${at}`);
+      log("跟单位置空出", {
+        trader: this.trader.id,
+        remaining: reading.remaining,
+        current: reading.current,
+        max: reading.max,
+      });
+    }
+    store.saveSlotState(
+      this.trader.id,
+      { remaining: reading.remaining, currentCount: reading.current, maxCount: reading.max },
+      at,
+    );
+  }
+
   private emitAlert(text: string, key: string): void {
     const { store, now, push } = this.deps;
     const at = now();
@@ -525,8 +607,8 @@ export class TraderRunner {
         `health|${now()}`,
       );
     }
-    // 币安挂了不影响 Telegram；告警不该等到恢复后才发。
-    if (this.deps.push && this.deps.notifier) {
+    // 币安挂了不影响推送；告警不该等到恢复后才发。
+    if (this.canPush) {
       await this.flushOutbox();
     }
   }

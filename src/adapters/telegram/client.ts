@@ -5,22 +5,17 @@
  * 超时/连接重置/5xx 结果不确定，不重试，交给下一轮的 outbox 补发（按信号去重）。
  */
 
+import { NotifierError } from "../notify/notifier.ts";
+
 export interface TelegramResult {
   messageId: number | null;
 }
 
-export class TelegramError extends Error {
-  readonly status: number;
-
+/** 4xx（除 429）是永久错误：chat_id 错、被踢、文本超长，重试无用。判断在 NotifierError 里。 */
+export class TelegramError extends NotifierError {
   constructor(message: string, status: number) {
-    super(message);
+    super(message, status);
     this.name = "TelegramError";
-    this.status = status;
-  }
-
-  /** 4xx（除 429）是永久错误：chat_id 错、被踢、文本超长，重试无用。 */
-  get permanent(): boolean {
-    return this.status >= 400 && this.status < 500 && this.status !== 429;
   }
 }
 
@@ -36,6 +31,7 @@ export interface TelegramOptions {
 }
 
 export class TelegramClient {
+  readonly channel = "telegram";
   private readonly baseUrl: string;
 
   constructor(private readonly options: TelegramOptions) {

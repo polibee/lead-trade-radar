@@ -1,6 +1,6 @@
 # lead-trade-radar
 
-监控币安合约带单员的**已成交委托**，每笔整理成一条 Telegram 信号，供人手动跟单。
+监控币安合约带单员的**已成交委托**，每笔整理成一条信号，推送到 Telegram 和/或飞书，供人手动跟单。
 不下单、不持有交易 API Key、不计算建议仓位。
 
 规则与口径见 [`docs/spec.md`](docs/spec.md)。
@@ -13,13 +13,14 @@
 - 可配置在信号推送成功后，补推该带单员 X 上的新推文（按推文 ID 去重，不重复刷屏）。
 - 多人配置；首次启动静默建基线，不刷屏。
 - 接口字段变化、连续拉取失败（带底层网络原因）、恢复、带单员停单都会告警。
+- 带单员从满员变为有空位时提醒一次（带剩余名额与检测时间），方便第一时间抢位置。
 
 ## 快速开始
 
 ```bash
 cd ~/projects/lead-trade-radar
 npm install
-cp .env.example .env && chmod 600 .env   # 填 Telegram token / chat id
+cp .env.example .env && chmod 600 .env   # 填 Telegram 或飞书凭据，至少一个
 
 # 本地预览：bootstrap + 跑一轮，只打印不发；默认写 var/preview.sqlite，不碰生产库
 npm run once
@@ -41,7 +42,7 @@ npm run tweets
 ```yaml
 pollSeconds: 60
 bootstrapDays: 14
-push: false          # true 才会发 Telegram
+push: false          # true 才会推送到已配置的渠道
 
 traders:
   - id: aoying
@@ -73,10 +74,40 @@ journalctl --user -u lead-trade-radar -f
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | BotFather 给的 token |
 | `TELEGRAM_CHAT_ID` | 私聊或群组 id |
+| `FEISHU_WEBHOOK_URL` | 飞书自定义机器人 webhook；配了就启用飞书渠道 |
+| `FEISHU_SECRET` | 机器人开启「签名校验」时的密钥；没开就留空 |
 | `RADAR_PUSH` | `1`/`0`，临时覆盖配置里的 push |
 | `CONFIG_PATH` | 默认 `config/traders.yaml` |
 | `DB_PATH` | 默认 `var/radar.sqlite` |
 | `HTTPS_PROXY` | 默认 `http://127.0.0.1:7890`（启动脚本已设） |
+
+## 推送渠道
+
+`push=true` 时至少要配置一个渠道，否则启动直接失败（避免以为在推送、实际一条没发）。
+Telegram 和飞书可以同时启用：各自有独立的待发队列和送达记录，一个渠道失败不会让另一个渠道重复收到消息，
+新接入的渠道也不会补发接入之前的历史信号。
+
+配好凭据后先自检，不需要启动币安轮询：
+
+```bash
+npm run notify:test                  # 给所有已配置渠道发一条测试消息
+npm run notify:test "自定义测试文案"
+```
+
+`npm run notify:test` 不会自动走代理。如果本机访问 Telegram 需要代理，先
+`export NODE_USE_ENV_PROXY=1 HTTPS_PROXY=http://127.0.0.1:7890`（飞书一般不需要代理）。
+
+### 飞书
+
+1. 群设置 → 群机器人 → 添加机器人 → **自定义机器人**。
+2. 安全设置选 **签名校验**（不建议用关键词校验：它要求每条消息都含关键词，会破坏信号文案），
+   把密钥填到 `FEISHU_SECRET`，webhook 地址填到 `FEISHU_WEBHOOK_URL`。
+3. 只能用 IP 白名单时，把运行机器的出口 IP 加进白名单，`FEISHU_SECRET` 留空即可。
+
+消息用 `msg_type: text`，正文与 Telegram 完全一致：纯文本渲染，带单员昵称里有特殊字符也不会发送失败。
+
+⚠️ webhook URL 里的 token 等同机器人密码：不要提交到仓库、不要贴到聊天里。
+日志和报错只打渠道名与业务错误码，不会输出 URL。
 
 ## 数据与免责声明
 

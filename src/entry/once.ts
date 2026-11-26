@@ -30,7 +30,7 @@ if (!trader) {
 }
 
 const runner = new TraderRunner(
-  { store, client, notifier: null, push: false, bootstrapDays: config.bootstrapDays, now: Date.now, log, priceOf, depthOf },
+  { store, client, notifiers: [], push: false, bootstrapDays: config.bootstrapDays, now: Date.now, log, priceOf, depthOf },
   trader,
 );
 

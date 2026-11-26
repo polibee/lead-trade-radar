@@ -46,6 +46,7 @@ export function loadPositions(): ClosedPosition[] {
 
 export function loadDetail(): TraderDetail {
   const raw = read("detail.json") as { data: Record<string, unknown> };
+  const num = (value: unknown): number | null => (value == null ? null : Number(value));
   return {
     leadPortfolioId: String(raw.data.leadPortfolioId),
     nickname: String(raw.data.nickname),
@@ -54,6 +55,8 @@ export function loadDetail(): TraderDetail {
     marginBalance: Number(raw.data.marginBalance),
     aumAmount: Number(raw.data.aumAmount),
     lastTradeTime: Number(raw.data.lastTradeTime),
+    currentCopyCount: num(raw.data.currentCopyCount),
+    maxCopyCount: num(raw.data.maxCopyCount),
   };
 }
 

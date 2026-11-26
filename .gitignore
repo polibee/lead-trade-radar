@@ -3,3 +3,4 @@ var/
 .env
 coverage/
 *.log
+.zcode/

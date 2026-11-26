@@ -53,6 +53,44 @@ describe("币安接口适配器", () => {
     await expect(client.fetchOrders("123", 0, 10)).rejects.toBeInstanceOf(SchemaChangedError);
   });
 
+  it("detail 解析跟单席位，上限优先取风控后的 finalEffectiveMaxCopyCount", async () => {
+    const detailWith = (fields: Record<string, unknown>) =>
+      (async () =>
+        jsonResponse({
+          code: "000000",
+          success: true,
+          data: {
+            leadPortfolioId: "123456",
+            nickname: "测试",
+            ...fields,
+          },
+        })) as unknown as typeof fetch;
+
+    const base = { currentCopyCount: 998, maxCopyCount: 1000 };
+
+    // 风控上限存在且为正 → 用它
+    const guarded = await new BapiClient({
+      fetch: detailWith({ ...base, finalEffectiveMaxCopyCount: 900 }),
+      retries: 0,
+    }).fetchDetail("123456");
+    expect(guarded).toMatchObject({ currentCopyCount: 998, maxCopyCount: 900 });
+
+    // 风控上限为 null → 退回 maxCopyCount
+    const fallback = await new BapiClient({
+      fetch: detailWith({ ...base, finalEffectiveMaxCopyCount: null }),
+      retries: 0,
+    }).fetchDetail("123456");
+    expect(fallback.maxCopyCount).toBe(1000);
+
+    // 两个字段都没有 → null，不当作 0
+    const missing = await new BapiClient({
+      fetch: detailWith({}),
+      retries: 0,
+    }).fetchDetail("123456");
+    expect(missing.currentCopyCount).toBeNull();
+    expect(missing.maxCopyCount).toBeNull();
+  });
+
   it("业务错误直接抛出，不重试", async () => {
     let calls = 0;
     const fetchMock = (async () => {

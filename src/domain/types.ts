@@ -55,6 +55,13 @@ export interface TraderDetail {
   marginBalance: number;
   aumAmount: number;
   lastTradeTime: number;
+  /**
+   * 跟单席位：当前跟单人数与上限。
+   * 字段缺失时为 null（不当作 0，避免误报「已满员」）。
+   * 上限优先取 `finalEffectiveMaxCopyCount`（风控后的实际可跟单数），缺失再退回 `maxCopyCount`。
+   */
+  currentCopyCount: number | null;
+  maxCopyCount: number | null;
 }
 
 /** `lead-portfolio/transfer-history` 的一条资金划转。 */
