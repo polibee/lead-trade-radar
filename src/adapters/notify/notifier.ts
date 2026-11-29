@@ -8,7 +8,17 @@
 export interface Notifier {
   /** 渠道名，同时作为 signal_delivery.channel 的主键；不同渠道不能重名。 */
   readonly channel: string;
-  sendMessage(text: string): Promise<{ messageId: number | null }>;
+  /**
+   * 发送一条信号。
+   *
+   * - `text` 是渲染好的中文文案，Telegram / 飞书直接用；
+   * - `payload` 是结构化 JSON（SQLite `signal.payload`），只有机器渠道（NOFX
+   *   webhook）读取。文本渠道必须忽略它。
+   *
+   * 结构化字段（保证金倍数、推定持仓、流动性、延迟）只在 runner 生成信号时
+   * 存在，从不落库到 `signal.text`，所以机器渠道只能从这里拿到它们。
+   */
+  sendMessage(text: string, payload?: string): Promise<{ messageId: number | null }>;
 }
 
 /**

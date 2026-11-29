@@ -12,7 +12,7 @@ import type { TraderConfig } from "../config/config.ts";
 import { applyAnchor, applyOrder, createLedger, type Ledger } from "../domain/ledger.ts";
 import { orderBaseKey, orderDedupeKey } from "../domain/order.ts";
 import { renderOrderSignal, renderTweetDigest, fmtTime } from "../domain/render.ts";
-import { buildOrderSignal, type TraderRef } from "../domain/signal.ts";
+import { buildOrderSignal, buildWebhookPayload, type TraderRef } from "../domain/signal.ts";
 import { isSlotOpened, readSlots, renderSlotOpened } from "../domain/slots.ts";
 import { compareTweetIds, eligibleTweets, newestTweetId, newTweetsSince, type TweetSource } from "../domain/tweet.ts";
 import type { ClosedPosition, LeadOrder, TraderDetail, TransferRecord } from "../domain/types.ts";
@@ -268,12 +268,17 @@ export class TraderRunner {
               detectedAt,
             });
             const text = renderOrderSignal(signal);
+            const dedupeKey = orderDedupeKey(order);
+            // 结构化载荷必须在这里生成：保证金倍数、推定持仓、流动性、延迟
+            // 只在这个作用域里存在，signal.text 里只有中文。
+            const payload = JSON.stringify(buildWebhookPayload(signal, dedupeKey));
             // 先写 outbox 再写订单：即使进程在两条写入之间被杀，事务回滚后下一轮会重做。
             const inserted = store.insertSignal({
               traderId,
-              dedupeKey: orderDedupeKey(order),
+              dedupeKey,
               action: signal.action,
               text,
+              payload,
               createdAt: detectedAt,
               // shadow 模式下标记成“已处理”，避免将来打开推送时把历史信号一次性补发。
               sentAt: push ? null : detectedAt,
@@ -418,7 +423,7 @@ export class TraderRunner {
       for (const row of pending) {
         const key = `${row.traderId}\u0000${row.dedupeKey}`;
         try {
-          const result = await notifier.sendMessage(row.text);
+          const result = await notifier.sendMessage(row.text, row.payload ?? undefined);
           store.markChannelSent(row.traderId, row.dedupeKey, notifier.channel, now(), result.messageId);
           settled.set(key, row);
           delivered.set(key, row);

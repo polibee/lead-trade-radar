@@ -26,6 +26,11 @@ export interface SignalRow {
   dedupeKey: string;
   action: string;
   text: string;
+  /**
+   * 结构化 JSON（WebhookPayload）。机器渠道读它；文本渠道忽略。
+   * 迁移前写入的旧行没有这个字段，因此永远可能为 null。
+   */
+  payload?: string | null;
   createdAt: number;
   sentAt: number | null;
   messageId: number | null;
@@ -183,6 +188,11 @@ const MIGRATIONS = [
     observed_at INTEGER NOT NULL
   );
   `,
+  `
+  -- 结构化载荷：机器渠道（NOFX webhook）需要保证金倍数、推定持仓、流动性这些
+  -- 只在生成信号时存在的值；它们不进 signal.text，所以必须单独一列。
+  ALTER TABLE signal ADD COLUMN payload TEXT;
+  `,
 ];
 
 function mapSignal(row: Record<string, unknown>): SignalRow {
@@ -191,6 +201,7 @@ function mapSignal(row: Record<string, unknown>): SignalRow {
     dedupeKey: String(row.dedupe_key),
     action: String(row.action),
     text: String(row.text),
+    payload: row.payload === null || row.payload === undefined ? null : String(row.payload),
     createdAt: Number(row.created_at),
     sentAt: row.sent_at === null ? null : Number(row.sent_at),
     messageId: row.message_id === null ? null : Number(row.message_id),
@@ -361,10 +372,19 @@ export class Store {  private readonly db: DatabaseSync;
   insertSignal(row: SignalRow): boolean {
     const result = this.db
       .prepare(
-        `INSERT OR IGNORE INTO signal (trader_id, dedupe_key, action, text, created_at, sent_at, message_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO signal (trader_id, dedupe_key, action, text, payload, created_at, sent_at, message_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(row.traderId, row.dedupeKey, row.action, row.text, row.createdAt, row.sentAt, row.messageId);
+      .run(
+        row.traderId,
+        row.dedupeKey,
+        row.action,
+        row.text,
+        row.payload ?? null,
+        row.createdAt,
+        row.sentAt,
+        row.messageId,
+      );
     return Number(result.changes) > 0;
   }
 

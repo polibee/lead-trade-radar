@@ -132,3 +132,87 @@ export function matchClosedPosition(
   }
   return best;
 }
+
+/**
+ * 机器渠道用的结构化载荷（WebhookPayload）。
+ *
+ * 为什么要单独一个函数：保证金倍数、推定持仓、加仓前变动、现价、流动性、延迟
+ * 这些值只在 runner 里生成信号时存在，`signal.text` 里只有渲染后的中文，
+ * 数据库也不保存它们（`docs/spec.md` §7 只持久化 text）。因此必须在信号生成
+ * 处序列化，否则机器渠道只能拿到一段无法解析的中文。
+ *
+ * 字段名与 NOFX 的 `trader/signalbot.Signal` 一一对应；新增字段时两侧一起改。
+ */
+export interface WebhookPayload {
+  schema: 1;
+  source: "lead-trade-radar";
+  dedupe_key: string;
+  trader: { id: string; portfolio_id: string; label: string };
+  action: Action;
+  direction: Direction;
+  symbol: string;
+  base_asset: string;
+  quote_asset: string;
+  side: string;
+  executed_qty: number;
+  avg_price: number;
+  notional_usd: number;
+  net_before: number | null;
+  net_after: number | null;
+  avg_open_price: number | null;
+  margin_ratio: number | null;
+  mark_price: number | null;
+  pnl_pct_before: number | null;
+  averaging_down: boolean;
+  liquidity: { level: string; depth_usd: number; share: number; band_pct: number } | null;
+  leverage: number | null;
+  detected_at: number;
+  order_time: number;
+  order_update_time: number;
+  /** 延迟毫秒：render.ts 里原本只用于文案，这里一并给出供下游过滤。 */
+  delay_ms: number;
+}
+
+export function buildWebhookPayload(signal: OrderSignal, dedupeKey: string): WebhookPayload {
+  const delayMs = Math.max(0, Math.round(signal.detectedAt - signal.order.orderUpdateTime));
+  return {
+    schema: 1,
+    source: "lead-trade-radar",
+    dedupe_key: dedupeKey,
+    trader: {
+      id: signal.trader.id,
+      portfolio_id: signal.trader.portfolioId,
+      label: signal.trader.label,
+    },
+    action: signal.action,
+    direction: signal.direction,
+    symbol: signal.order.symbol,
+    base_asset: signal.order.baseAsset,
+    quote_asset: signal.order.quoteAsset,
+    side: signal.order.side,
+    executed_qty: signal.order.executedQty,
+    avg_price: signal.order.avgPrice,
+    notional_usd: signal.notionalUsd,
+    // null 表示账本基线未知；下游必须跳过而不是猜。
+    net_before: signal.netBefore,
+    net_after: signal.netAfter,
+    avg_open_price: signal.avgOpenPrice,
+    margin_ratio: signal.marginRatio,
+    mark_price: signal.markPrice,
+    pnl_pct_before: signal.pnlPctBefore,
+    averaging_down: signal.averagingDown,
+    liquidity: signal.liquidity
+      ? {
+          level: signal.liquidity.level,
+          depth_usd: signal.liquidity.depthUsd,
+          share: signal.liquidity.share,
+          band_pct: signal.liquidity.bandPct,
+        }
+      : null,
+    leverage: signal.leverage,
+    detected_at: signal.detectedAt,
+    order_time: signal.order.orderTime,
+    order_update_time: signal.order.orderUpdateTime,
+    delay_ms: delayMs,
+  };
+}

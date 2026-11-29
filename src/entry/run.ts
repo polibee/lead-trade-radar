@@ -6,6 +6,8 @@
  * - DB_PATH      默认 <项目根>/var/radar.sqlite
  * - TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID  配了才启用 Telegram 渠道
  * - FEISHU_WEBHOOK_URL / FEISHU_SECRET     配了才启用飞书渠道（secret 仅在开启签名校验时需要）
+ * - NOFX_WEBHOOK_URL / NOFX_WEBHOOK_TOKEN  配了才启用 NOFX 结构化 webhook 渠道
+ *   （NOFX_WEBHOOK_SECRET 可选，配了会带 X-Signal-Signature 做 HMAC 校验）
  * - RADAR_PUSH   1/0，覆盖配置里的 push（便于临时打开）
  *
  * push=true 时至少要有一个渠道，否则启动即失败：避免以为在推送、实际什么都没发。
@@ -18,6 +20,7 @@ import { FeishuClient } from "../adapters/feishu/client.ts";
 import type { Notifier } from "../adapters/notify/notifier.ts";
 import { Store } from "../adapters/sqlite/store.ts";
 import { TelegramClient } from "../adapters/telegram/client.ts";
+import { NoFXWebhookClient } from "../adapters/webhook/client.ts";
 import { FxTwitterClient } from "../adapters/x/client.ts";
 import { TraderRunner } from "../app/runner.ts";
 import { loadConfig, pollMsOf, type TraderConfig } from "../config/config.ts";
@@ -56,11 +59,22 @@ if (push) {
       }),
     );
   }
+  // NOFX 渠道是唯一的结构化消费者；它的 token 必填，否则 NOFX 会 401。
+  if (process.env.NOFX_WEBHOOK_URL && process.env.NOFX_WEBHOOK_TOKEN) {
+    notifiers.push(
+      new NoFXWebhookClient({
+        url: process.env.NOFX_WEBHOOK_URL,
+        token: process.env.NOFX_WEBHOOK_TOKEN,
+        secret: process.env.NOFX_WEBHOOK_SECRET,
+        fetchImpl: fetch,
+      }),
+    );
+  }
 }
 
 if (push && notifiers.length === 0) {
   throw new Error(
-    "push=true 但没有配置任何推送渠道：需要 TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID，或 FEISHU_WEBHOOK_URL",
+    "push=true 但没有配置任何推送渠道：需要 TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID，或 FEISHU_WEBHOOK_URL，或 NOFX_WEBHOOK_URL + NOFX_WEBHOOK_TOKEN",
   );
 }
 
